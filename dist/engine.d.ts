@@ -45,8 +45,14 @@ export type EngineConfig = {
         syncId: number;
         rows: Row[];
     }>;
-    /** Sync actions after `syncId`, oldest first, at most `limit`. */
-    delta(syncId: number, limit: number): Promise<SyncAction[]>;
+    /**
+     * Sync actions after `syncId`, oldest first, at most `limit`. A page
+     * shorter than `limit` means there are no more. The server may compact
+     * them (only the newest action of each row), as long as the last action
+     * of a page is the newest one up to its id. `{ reset: true }` says the
+     * client is too far behind: the engine bootstraps again instead.
+     */
+    delta(syncId: number, limit: number): Promise<SyncAction[] | DeltaReset>;
     /** Calls `poke` when there may be new sync actions; returns the unsubscribe. */
     subscribe(poke: () => void): () => void;
     /**
@@ -62,6 +68,10 @@ export type EngineConfig = {
     }[]>;
     /** A transaction failed that no caller waits for (e.g. sent after a reload). */
     onError(name: string, error: string): void;
+};
+/** `EngineConfig.delta`'s answer when catching up would cost more than a bootstrap. */
+export type DeltaReset = {
+    reset: true;
 };
 /** Transactions per request; the rest go in the next one. */
 export declare const BATCH_LIMIT = 100;
@@ -158,6 +168,15 @@ export declare class SyncEngine {
     /** Held as long as this tab lives, so other tabs know it is open. */
     private holdTabLock;
     private bootstrap;
+    /**
+     * Bootstraps again while running, when the server says this client is
+     * too far behind (`DeltaReset`), like Replicache's `clear` patch: the
+     * pool gets the server's rows, the edits not confirmed yet stay laid over
+     * them, and nothing reloads. Lazy models are emptied and the shown
+     * queries fetched again, since the actions that kept them current were
+     * skipped. A failure is thrown to `catchUp`; the next poke tries again.
+     */
+    private reset;
     private subscribe;
     /** Applies every sync action after `lastSyncId`; one run at a time. */
     private catchUp;

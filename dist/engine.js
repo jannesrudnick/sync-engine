@@ -309,6 +309,29 @@ export class SyncEngine {
             }
         }
     }
+    /**
+     * Bootstraps again while running, when the server says this client is
+     * too far behind (`DeltaReset`), like Replicache's `clear` patch: the
+     * pool gets the server's rows, the edits not confirmed yet stay laid over
+     * them, and nothing reloads. Lazy models are emptied and the shown
+     * queries fetched again, since the actions that kept them current were
+     * skipped. A failure is thrown to `catchUp`; the next poke tries again.
+     */
+    async reset() {
+        const lazy = this.config.lazy ?? [];
+        const { lastSyncId, rows } = await this.config.bootstrap(this.config.models.filter((m) => !lazy.includes(m)));
+        this.pool.load(rows);
+        this.lastSyncId = lastSyncId;
+        this.completeConfirmed();
+        for (const state of this.queries.values()) {
+            state.ids = null;
+            state.version++;
+        }
+        await this.persistAll(rows);
+        for (const state of this.queries.values())
+            if (state.watchers > 0 && state.spec)
+                this.loadQuery(state.spec).catch((e) => console.error("sync query failed", e));
+    }
     subscribe() {
         let timer;
         const poke = () => {
@@ -338,10 +361,18 @@ export class SyncEngine {
         }
         this.catchingUp = (async () => {
             try {
+                // A server that keeps asking for one would bootstrap forever.
+                let resets = 0;
                 do {
                     this.catchUpAgain = false;
                     for (;;) {
                         const actions = await this.config.delta(this.lastSyncId, DELTA_LIMIT);
+                        if (!Array.isArray(actions)) {
+                            if (resets++)
+                                throw new Error("delta asked for a reset again");
+                            await this.reset();
+                            continue;
+                        }
                         if (actions.length)
                             await this.applyActions(actions);
                         if (actions.length < DELTA_LIMIT)
@@ -496,6 +527,8 @@ export class SyncEngine {
             return;
         const models = this.config.models;
         await write(db, [...models, META], (store) => {
+            // Stored query results go too: they name rows of the old state.
+            store(META).clear();
             for (const m of models) {
                 store(m).clear();
                 for (const r of rows[m] ?? [])

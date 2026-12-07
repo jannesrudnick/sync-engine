@@ -7,6 +7,7 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
 - **Object pool.** Every row the user may read lives in memory (`src/pool.ts`) and in IndexedDB (`src/idb.ts`, one database per user). After the first visit, the app renders from IndexedDB at once and catches up in the background.
 - **Sync actions.** A trigger appends each change of a synced table to `sync_actions`. The `id` of that row is the sync id, and a user's sync ids commit in order. The client keeps its `lastSyncId` and fetches everything after it. Realtime on `sync_actions` only pokes the client to fetch; it is not the source of truth. Focus and `online` poke it too.
 - **Bootstrap.** Runs on the first start, or when `schemaVersion` changes: it loads all rows plus the sync id they are as of. Lazy models are left out; queries load their rows from a server view (see step 7).
+- **Compaction and reset.** `sync_actions` is a log and stays whole. The delta may send only the newest action of each row after the client's sync id (`sync_delta` in `schema.sql`, `supabaseSource(…, { deltaFunction: "sync_delta" })`), so a client that was away gets each row once. When the client is too far behind, the delta answers `{ reset: true }` and the engine bootstraps again while running: the pool gets the server's rows, unconfirmed edits stay laid over them, and nothing reloads (like Replicache's `clear`, Electric's `must-refetch`).
 - **Transactions.** An edit is a server mutation (`name`, `args`) plus its optimistic changes (`set` / `patch` / `delete` of rows):
   - The changes are laid over the pool in the same tick.
   - The transaction is stored in IndexedDB and sent in batches, in order (`EngineConfig.send`).
@@ -60,7 +61,8 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
      new SyncEngine({
        name: `myapp-sync:${userId}`,
        schemaVersion: 1,
-       ...supabaseSource(createBrowserClient(), COLUMNS), // models, bootstrap, delta, realtime, queries
+       // models, bootstrap, delta, realtime, queries; deltaFunction: compacted delta (schema.sql)
+       ...supabaseSource(createBrowserClient(), COLUMNS, { deltaFunction: "sync_delta" }),
        lazy: ["issues"], // optional: loaded by queries only (step 7)
        send: runTransactions,
        onError: (_name, error) => toast.error(error),
@@ -166,4 +168,4 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
 - One sync group per user (`user_id`). Linear has workspaces and teams. A team model would add a group column and filter on it.
 - Views scan whole models. Add indexes by foreign key once a model holds tens of thousands of rows.
 - Lazy models (step 7) are loaded by equality queries on a view; ranges, paging and search need a view per case. Their rows are never evicted from the pool. Leave large columns out of the trigger and load them on demand.
-- `sync_actions` is never pruned. Prune old rows once it gets large: a client behind the oldest row then needs a full bootstrap (TODO: detect it).
+- `sync_actions` is never pruned; it can serve as the history of every row. Compaction happens when reading (`sync_delta`), and clients far behind bootstrap again. If you prune it anyway, have `sync_delta` answer `{ reset: true }` to a client whose sync id is older than the oldest row.

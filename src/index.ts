@@ -2,6 +2,7 @@ export {
   BATCH_LIMIT,
   SyncEngine,
   queryKey,
+  type DeltaReset,
   type EngineConfig,
 } from "./engine"
 export type { Pool, SyncAction } from "./pool"
@@ -19,7 +20,12 @@ export type {
   RowOf,
   Schema,
 } from "./types"
-export { lastSyncId, runDraftMutation, supabaseSource } from "./supabase"
+export {
+  lastSyncId,
+  runDraftMutation,
+  supabaseSource,
+  type SupabaseSourceOptions,
+} from "./supabase"
 export {
   DRAFT_MUTATIONS,
   type Draft,

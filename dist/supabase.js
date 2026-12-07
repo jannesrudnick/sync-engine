@@ -9,7 +9,7 @@ const PAGE_SIZE = 1000;
 export function supabaseSource(
 // Any typed client: the engine reads tables by name.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-sb, columns) {
+sb, columns, options = {}) {
     const cols = columns;
     /** Every row of `model` in `source` (its table by default) matching `params`. */
     async function all(model, source = model, params = {}) {
@@ -44,6 +44,16 @@ sb, columns) {
             return { syncId, rows: await all(model, source, params) };
         },
         async delta(syncId, limit) {
+            if (options.deltaFunction) {
+                const { data, error } = await sb.rpc(options.deltaFunction, {
+                    after: syncId,
+                    max: limit,
+                });
+                if (error)
+                    throw error;
+                const answer = data;
+                return answer.reset ? { reset: true } : (answer.actions ?? []);
+            }
             const { data, error } = await sb
                 .from("sync_actions")
                 .select("id, model, model_id, action, data")

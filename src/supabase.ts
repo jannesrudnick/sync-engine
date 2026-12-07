@@ -8,6 +8,17 @@ import type { Columns, ModelName, Row } from "./types"
 // PostgREST returns at most `max_rows` rows per request (Supabase: 1000).
 const PAGE_SIZE = 1000
 
+export type SupabaseSourceOptions = {
+  /**
+   * A Postgres function `(after bigint, max int) returns jsonb` answering
+   * the delta: `{ "actions": [...] }` (compacted: the newest action of each
+   * row after `after`) or `{ "reset": true }` for a client too far behind.
+   * See `sync_delta` in `schema.sql`. Without it the delta reads
+   * `sync_actions` directly, every action.
+   */
+  deltaFunction?: string
+}
+
 /**
  * Models, bootstrap, delta, realtime and queries for a Supabase project
  * with the `sync_actions` table of `schema.sql`. `columns` lists per table
@@ -17,7 +28,8 @@ export function supabaseSource(
   // Any typed client: the engine reads tables by name.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   sb: SupabaseClient<any, any, any>,
-  columns: Columns
+  columns: Columns,
+  options: SupabaseSourceOptions = {}
 ): Pick<
   EngineConfig,
   "models" | "bootstrap" | "delta" | "subscribe" | "query"
@@ -63,6 +75,15 @@ export function supabaseSource(
     },
 
     async delta(syncId, limit) {
+      if (options.deltaFunction) {
+        const { data, error } = await sb.rpc(options.deltaFunction, {
+          after: syncId,
+          max: limit,
+        })
+        if (error) throw error
+        const answer = data as { reset?: boolean; actions?: SyncAction[] }
+        return answer.reset ? { reset: true } : (answer.actions ?? [])
+      }
       const { data, error } = await sb
         .from("sync_actions")
         .select("id, model, model_id, action, data")

@@ -57,8 +57,14 @@ export type EngineConfig = {
     source: string,
     params: Record<string, unknown>
   ): Promise<{ syncId: number; rows: Row[] }>
-  /** Sync actions after `syncId`, oldest first, at most `limit`. */
-  delta(syncId: number, limit: number): Promise<SyncAction[]>
+  /**
+   * Sync actions after `syncId`, oldest first, at most `limit`. A page
+   * shorter than `limit` means there are no more. The server may compact
+   * them (only the newest action of each row), as long as the last action
+   * of a page is the newest one up to its id. `{ reset: true }` says the
+   * client is too far behind: the engine bootstraps again instead.
+   */
+  delta(syncId: number, limit: number): Promise<SyncAction[] | DeltaReset>
   /** Calls `poke` when there may be new sync actions; returns the unsubscribe. */
   subscribe(poke: () => void): () => void
   /**
@@ -71,6 +77,9 @@ export type EngineConfig = {
   /** A transaction failed that no caller waits for (e.g. sent after a reload). */
   onError(name: string, error: string): void
 }
+
+/** `EngineConfig.delta`'s answer when catching up would cost more than a bootstrap. */
+export type DeltaReset = { reset: true }
 
 /** An edit: the server mutation (`name`, `args`) and its optimistic changes. */
 type Transaction = {
@@ -430,6 +439,34 @@ export class SyncEngine {
     }
   }
 
+  /**
+   * Bootstraps again while running, when the server says this client is
+   * too far behind (`DeltaReset`), like Replicache's `clear` patch: the
+   * pool gets the server's rows, the edits not confirmed yet stay laid over
+   * them, and nothing reloads. Lazy models are emptied and the shown
+   * queries fetched again, since the actions that kept them current were
+   * skipped. A failure is thrown to `catchUp`; the next poke tries again.
+   */
+  private async reset() {
+    const lazy = this.config.lazy ?? []
+    const { lastSyncId, rows } = await this.config.bootstrap(
+      this.config.models.filter((m) => !lazy.includes(m))
+    )
+    this.pool.load(rows)
+    this.lastSyncId = lastSyncId
+    this.completeConfirmed()
+    for (const state of this.queries.values()) {
+      state.ids = null
+      state.version++
+    }
+    await this.persistAll(rows)
+    for (const state of this.queries.values())
+      if (state.watchers > 0 && state.spec)
+        this.loadQuery(state.spec).catch((e) =>
+          console.error("sync query failed", e)
+        )
+  }
+
   private subscribe() {
     let timer: ReturnType<typeof setTimeout> | undefined
     const poke = () => {
@@ -460,6 +497,8 @@ export class SyncEngine {
     }
     this.catchingUp = (async () => {
       try {
+        // A server that keeps asking for one would bootstrap forever.
+        let resets = 0
         do {
           this.catchUpAgain = false
           for (;;) {
@@ -467,6 +506,11 @@ export class SyncEngine {
               this.lastSyncId,
               DELTA_LIMIT
             )
+            if (!Array.isArray(actions)) {
+              if (resets++) throw new Error("delta asked for a reset again")
+              await this.reset()
+              continue
+            }
             if (actions.length) await this.applyActions(actions)
             if (actions.length < DELTA_LIMIT) break
           }
@@ -617,6 +661,8 @@ export class SyncEngine {
     if (!db) return
     const models = this.config.models
     await write(db, [...models, META], (store) => {
+      // Stored query results go too: they name rows of the old state.
+      store(META).clear()
       for (const m of models) {
         store(m).clear()
         for (const r of rows[m] ?? []) store(m).put(r)

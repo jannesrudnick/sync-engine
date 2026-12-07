@@ -89,3 +89,58 @@ end;
 $$;
 
 revoke execute on function public.record_sync_action() from public, anon, authenticated;
+
+-- The compacted delta (supabaseSource's `deltaFunction`): the actions after
+-- `after` the caller may read (RLS), only the newest of each row, oldest
+-- first, at most `max`. The last one is the newest action up to its id, so
+-- the client's sync id moves to it; rows whose newest action lies beyond
+-- come on a later page, and a page shorter than `max` is the last.
+-- `{ "reset": true }` when the first action the client is missing is older
+-- than 30 days: it bootstraps again instead. Measured from the first missed
+-- action, so a client that just bootstrapped is never reset.
+create function public.sync_delta(after bigint, max integer)
+returns jsonb
+language plpgsql
+stable
+set search_path = ''
+as $$
+declare
+  page_size integer := least(greatest(coalesce(sync_delta.max, 1000), 1), 1000);
+  cursor_id bigint := coalesce(sync_delta.after, 0);
+  first_missed timestamptz;
+  actions jsonb;
+begin
+  with visible as (
+    select s.id, s.model, s.model_id, s.created_at from public.sync_actions s
+    where s.user_id = (select auth.uid()) and s.id > cursor_id
+  ),
+  newest as (
+    select distinct on (v.model, v.model_id) v.id
+    from visible v
+    order by v.model, v.model_id, v.id desc
+  ),
+  page as (
+    select n.id from newest n order by n.id limit page_size
+  )
+  select
+    (select v.created_at from visible v order by v.id limit 1),
+    coalesce(
+      (select jsonb_agg(
+          jsonb_build_object(
+            'id', s.id, 'model', s.model, 'model_id', s.model_id,
+            'action', s.action, 'data', s.data
+          ) order by s.id)
+        from page p join public.sync_actions s on s.id = p.id),
+      '[]'::jsonb
+    )
+  into first_missed, actions;
+
+  if first_missed < now() - interval '30 days' then
+    return jsonb_build_object('reset', true);
+  end if;
+  return jsonb_build_object('actions', actions);
+end;
+$$;
+
+revoke execute on function public.sync_delta(bigint, integer) from public, anon;
+grant execute on function public.sync_delta(bigint, integer) to authenticated;
