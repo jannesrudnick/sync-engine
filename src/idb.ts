@@ -23,7 +23,17 @@ export function openDb(name: string, version: number, stores: string[]) {
     for (const s of Array.from(db.objectStoreNames)) db.deleteObjectStore(s)
     for (const s of stores) db.createObjectStore(s, { keyPath: "id" })
   }
-  return result(req)
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    let blocked = false
+    // Opened after all, once given up on: let go, or it blocks the next upgrade.
+    req.onsuccess = () => (blocked ? req.result.close() : resolve(req.result))
+    req.onerror = () => reject(req.error)
+    // An older tab without `onversionchange` would hold the upgrade forever.
+    req.onblocked = () => {
+      blocked = true
+      reject(new Error(`${name} is held by another tab`))
+    }
+  })
 }
 
 export const getAll = <T>(db: IDBDatabase, store: string) =>

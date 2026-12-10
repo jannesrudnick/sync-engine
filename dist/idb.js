@@ -20,7 +20,17 @@ export function openDb(name, version, stores) {
         for (const s of stores)
             db.createObjectStore(s, { keyPath: "id" });
     };
-    return result(req);
+    return new Promise((resolve, reject) => {
+        let blocked = false;
+        // Opened after all, once given up on: let go, or it blocks the next upgrade.
+        req.onsuccess = () => (blocked ? req.result.close() : resolve(req.result));
+        req.onerror = () => reject(req.error);
+        // An older tab without `onversionchange` would hold the upgrade forever.
+        req.onblocked = () => {
+            blocked = true;
+            reject(new Error(`${name} is held by another tab`));
+        };
+    });
 }
 export const getAll = (db, store) => result(db.transaction(store).objectStore(store).getAll());
 /** Runs `fn` in one readwrite transaction over `stores`; resolves on commit. */

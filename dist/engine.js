@@ -233,9 +233,18 @@ export class SyncEngine {
                 META,
                 TRANSACTIONS,
             ]);
+            const db = this.db;
+            // A newer version in another tab waits until every older one lets go:
+            // give way and run from memory, instead of blocking it forever.
+            db.onversionchange = () => {
+                db.close();
+                if (this.db === db)
+                    this.db = null;
+            };
         }
         catch {
-            // Private mode or blocked storage: run from memory only.
+            // Private mode, blocked storage or an older tab holding the cache:
+            // run from memory only.
             this.db = null;
         }
         const cached = await this.readCache().catch(() => null);
