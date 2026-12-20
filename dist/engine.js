@@ -626,11 +626,11 @@ export class SyncEngine {
                 break;
         }
         const ids = new Set(result.rows.map((r) => r.id));
-        // Lazy rows miss changes while no query shows them: the answer replaces
-        // what the pool has of it.
-        const replace = newer && this.lazy.has(spec.model);
-        const gone = replace ? this.goneFrom(state, spec, ids) : [];
-        const added = this.pool.merge(spec.model, result.rows, replace, gone);
+        // The pool may have missed changes of rows only queries ask for (a lazy
+        // model's, or those a server leaves out of the bootstrap and the delta):
+        // a newer answer replaces what it has.
+        const gone = newer ? this.goneFrom(state, spec, ids) : [];
+        const added = this.pool.merge(spec.model, result.rows, newer, gone);
         state.ids = ids;
         state.version++;
         this.pool.touch([spec.model]);

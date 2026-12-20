@@ -130,6 +130,7 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
    - Results are cached in IndexedDB, so the next visit shows them at once and fetches in the background.
    - `useLoadedQuery` suspends instead of returning undefined; `getEngine().loadQuery(spec)` / `queryRows(spec)` outside React.
    - Sync actions keep the loaded rows of lazy models current, and never bring rows no query asked for. A server may leave the actions of lazy models out of the delta and only name the models (`DeltaPage.changed`): the shown queries of them are then fetched again, and what they no longer return leaves the pool.
+   - An ordinary model can be partial as well: let `bootstrap` and `delta` bring only the rows the app works with (contacts in an open deal, not all contacts), and open any other row with a query. Name the model in `DeltaPage.changed` when the delta leaves actions of it out. A newer query answer always replaces what the pool has.
 
 8. Or write with drafts, as with Linear's models: assign fields, then `save()`. A save is a `commit` of a generic mutation (`sync.create` / `sync.update` / `sync.delete`), so it is optimistic, queued and rolled back like any other edit.
 

@@ -205,6 +205,25 @@ test("lazy rows come only with a query and follow it", async () => {
   e.stop()
 })
 
+test("a query refreshes a row the server leaves out of bootstrap and delta", async () => {
+  const s = server({ people: [{ id: id(1), name: "in" }] })
+  const e = start(s, newDb())
+  await e.ready
+  const spec = { model: "people", source: "people", params: { id: id(2) } }
+  s.rows.people = [...s.rows.people, { id: id(2), name: "old" }]
+  await e.loadQuery(spec)
+  assert.equal(e.pool.get("people", id(2)).name, "old")
+
+  // Changed on the server, and nothing told the client.
+  s.rows.people = [{ id: id(1), name: "in" }, { id: id(2), name: "new" }]
+  await e.loadQuery(spec)
+  assert.equal(e.pool.get("people", id(2)).name, "new")
+  s.rows.people = [{ id: id(1), name: "in" }]
+  await e.loadQuery(spec)
+  assert.deepEqual(e.pool.rows("people").map((r) => r.id), [id(1)])
+  e.stop()
+})
+
 test("an index follows edits, rollbacks and server changes", async () => {
   const s = server({ people: [{ id: id(1), team: "a" }, { id: id(2), team: "a" }] })
   const e = start(s, newDb())

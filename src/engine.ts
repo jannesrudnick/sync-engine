@@ -32,6 +32,8 @@ import type {
  *   current and never bring others; a server that leaves them out of the
  *   delta names the model (`DeltaPage.changed`), and the shown queries of
  *   it are fetched again.
+ * - An ordinary model may be partial too: the server bootstraps and sends
+ *   the rows the app works with, and a query loads any other one.
  * - A new version of the app that syncs other columns loads only the models
  *   that changed (`signatures`); unsent edits survive it.
  *
@@ -99,7 +101,7 @@ export type DeltaReset = { reset: true }
 
 /**
  * A page that leaves out actions: `syncId` is how far it got (its last
- * action may be older), `changed` the lazy models it left actions out of.
+ * action may be older), `changed` the models it left actions out of.
  */
 export type DeltaPage = {
   actions: SyncAction[]
@@ -826,11 +828,11 @@ export class SyncEngine {
       if (newer || attempt === QUERY_ATTEMPTS) break
     }
     const ids = new Set(result.rows.map((r) => r.id))
-    // Lazy rows miss changes while no query shows them: the answer replaces
-    // what the pool has of it.
-    const replace = newer && this.lazy.has(spec.model)
-    const gone = replace ? this.goneFrom(state, spec, ids) : []
-    const added = this.pool.merge(spec.model, result.rows, replace, gone)
+    // The pool may have missed changes of rows only queries ask for (a lazy
+    // model's, or those a server leaves out of the bootstrap and the delta):
+    // a newer answer replaces what it has.
+    const gone = newer ? this.goneFrom(state, spec, ids) : []
+    const added = this.pool.merge(spec.model, result.rows, newer, gone)
     state.ids = ids
     state.version++
     this.pool.touch([spec.model])

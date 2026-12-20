@@ -21,6 +21,8 @@ import type { Change, FieldsOf, ModelName, MutationArgs, MutationName, QuerySpec
  *   current and never bring others; a server that leaves them out of the
  *   delta names the model (`DeltaPage.changed`), and the shown queries of
  *   it are fetched again.
+ * - An ordinary model may be partial too: the server bootstraps and sends
+ *   the rows the app works with, and a query loads any other one.
  * - A new version of the app that syncs other columns loads only the models
  *   that changed (`signatures`); unsent edits survive it.
  *
@@ -90,7 +92,7 @@ export type DeltaReset = {
 };
 /**
  * A page that leaves out actions: `syncId` is how far it got (its last
- * action may be older), `changed` the lazy models it left actions out of.
+ * action may be older), `changed` the models it left actions out of.
  */
 export type DeltaPage = {
     actions: SyncAction[];
