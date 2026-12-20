@@ -34,8 +34,12 @@ export type DraftMethods = {
      * Commits the changed fields (all of them for a new draft). Resolves like
      * `commit`: to the error message once it failed and was rolled back, or
      * undefined once the server ran it. Without changes it does nothing.
+     * `{ undo: false }` keeps it out of `SyncEngine.undo`: for what the app
+     * saves by itself (a row was opened), not the user.
      */
-    save(): Promise<string | undefined>;
+    save(options?: {
+        undo?: boolean;
+    }): Promise<string | undefined>;
     /** Deletes the row (a new draft is only discarded). */
     delete(): Promise<string | undefined>;
     /** Forgets the fields set since the last save. */
@@ -61,9 +65,7 @@ export type Draft<T extends {
 } = Row> = Omit<T, "id"> & {
     readonly id: string;
 } & DraftMethods;
-type Engine = Pick<SyncEngine, "pool" | "commit"> & {
-    remember(edit: Edit): void;
-};
+type Engine = Pick<SyncEngine, "pool" | "commit" | "remember">;
 export declare function makeDraft<T extends {
     id: string;
 }>(engine: Engine, model: string, id: string, isNew: boolean, fields?: Record<string, unknown>): Draft<T>;

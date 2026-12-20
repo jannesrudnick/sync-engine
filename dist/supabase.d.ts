@@ -10,13 +10,20 @@ export type SupabaseSourceOptions = {
      * `sync_actions` directly, every action.
      */
     deltaFunction?: string;
+    /**
+     * The private broadcast channels a database trigger pokes (see
+     * `poke_sync_clients` in `schema.sql`). Without it every client listens
+     * to all inserts into `sync_actions`, and the database checks each of them
+     * against RLS for each client: fine for a few users, not for many.
+     */
+    topics?: readonly string[];
 };
 /**
  * Models, bootstrap, delta, realtime and queries for a Supabase project
  * with the `sync_actions` table of `schema.sql`. `columns` lists per table
  * the columns its trigger records; RLS decides which rows the user gets.
  */
-export declare function supabaseSource(sb: SupabaseClient<any, any, any>, columns: Columns, options?: SupabaseSourceOptions): Pick<EngineConfig, "models" | "bootstrap" | "delta" | "subscribe" | "query">;
+export declare function supabaseSource(sb: SupabaseClient<any, any, any>, columns: Columns, options?: SupabaseSourceOptions): Pick<EngineConfig, "models" | "signatures" | "bootstrap" | "delta" | "subscribe" | "query">;
 /**
  * The newest sync id the user can see, for the server's answer to a batch
  * of transactions (see `EngineConfig.send`).

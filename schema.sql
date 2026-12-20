@@ -144,3 +144,41 @@ $$;
 
 revoke execute on function public.sync_delta(bigint, integer) from public, anon;
 grant execute on function public.sync_delta(bigint, integer) to authenticated;
+
+-- The poke (supabaseSource's `topics`): tells the clients that there is
+-- something to fetch, once per transaction and topic, when it commits. Here
+-- one topic per user; with shared rows, one per group that reads them.
+--
+--   supabaseSource(sb, COLUMNS, { topics: [`sync:${userId}`] })
+--
+-- The app then needs no `alter publication` for sync_actions.
+create function public.poke_sync_clients()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  topic text := 'sync:' || new.user_id;
+  poked text := coalesce(current_setting('sync.poked', true), '');
+begin
+  if position(topic in poked) = 0 then
+    perform set_config('sync.poked', poked || ' ' || topic, true);
+    perform realtime.send('{}'::jsonb, 'poke', topic, true);
+  end if;
+  return null;
+end;
+$$;
+
+revoke execute on function public.poke_sync_clients() from public, anon, authenticated;
+
+create trigger poke_sync_clients
+  after insert on public.sync_actions
+  for each row execute function public.poke_sync_clients();
+
+create policy "own sync topic" on realtime.messages
+  for select to authenticated
+  using (
+    extension = 'broadcast'
+    and (select realtime.topic()) = 'sync:' || (select auth.uid())
+  );

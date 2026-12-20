@@ -17,7 +17,17 @@ export type SupabaseSourceOptions = {
    * `sync_actions` directly, every action.
    */
   deltaFunction?: string
+  /**
+   * The private broadcast channels a database trigger pokes (see
+   * `poke_sync_clients` in `schema.sql`). Without it every client listens
+   * to all inserts into `sync_actions`, and the database checks each of them
+   * against RLS for each client: fine for a few users, not for many.
+   */
+  topics?: readonly string[]
 }
+
+/** How often to look for changes by hand while realtime is not connected. */
+const FALLBACK_POLL_MS = 30_000
 
 /**
  * Models, bootstrap, delta, realtime and queries for a Supabase project
@@ -32,7 +42,7 @@ export function supabaseSource(
   options: SupabaseSourceOptions = {}
 ): Pick<
   EngineConfig,
-  "models" | "bootstrap" | "delta" | "subscribe" | "query"
+  "models" | "signatures" | "bootstrap" | "delta" | "subscribe" | "query"
 > {
   const cols = columns as Record<string, readonly string[]>
 
@@ -43,13 +53,14 @@ export function supabaseSource(
     params: Record<string, unknown> = {}
   ) {
     const rows: Row[] = []
-    for (let from = 0; ; from += PAGE_SIZE) {
+    for (;;) {
       let q = sb.from(source).select(cols[model].join(","))
       for (const [column, value] of Object.entries(params))
         q = value === null ? q.is(column, null) : q.eq(column, value)
-      const { data, error } = await q
-        .order("id")
-        .range(from, from + PAGE_SIZE - 1)
+      // After the last id, not by offset: an offset reads all it skips.
+      const last = rows.at(-1)
+      if (last) q = q.gt("id", last.id)
+      const { data, error } = await q.order("id").limit(PAGE_SIZE)
       if (error) throw error
       rows.push(...((data ?? []) as unknown as Row[]))
       if ((data?.length ?? 0) < PAGE_SIZE) return rows
@@ -58,6 +69,10 @@ export function supabaseSource(
 
   return {
     models: Object.keys(columns) as ModelName[],
+
+    signatures: Object.fromEntries(
+      Object.entries(cols).map(([m, list]) => [m, [...list].sort().join()])
+    ),
 
     async bootstrap(models) {
       // The sync id first: changes made while the rows load come again as
@@ -95,6 +110,7 @@ export function supabaseSource(
     },
 
     subscribe(poke) {
+      if (options.topics) return subscribeTopics(sb, options.topics, poke)
       const channel = sb
         .channel("sync")
         .on(
@@ -106,6 +122,38 @@ export function supabaseSource(
         .subscribe((status) => status === "SUBSCRIBED" && poke())
       return () => void sb.removeChannel(channel)
     },
+  }
+}
+
+function subscribeTopics(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  sb: SupabaseClient<any, any, any>,
+  topics: readonly string[],
+  poke: () => void
+) {
+  const joined = new Set<string>()
+  const channels = topics.map((topic) =>
+    sb
+      .channel(topic, { config: { private: true } })
+      .on("broadcast", { event: "poke" }, poke)
+  )
+  // Private channels are joined with the user's token.
+  void sb.realtime.setAuth().then(() =>
+    channels.forEach((channel, i) =>
+      channel.subscribe((status) => {
+        if (status !== "SUBSCRIBED") return void joined.delete(topics[i])
+        joined.add(topics[i])
+        // Realtime does not replay what happened while it was disconnected.
+        poke()
+      })
+    )
+  )
+  const fallback = setInterval(() => {
+    if (joined.size < topics.length && !document.hidden) poke()
+  }, FALLBACK_POLL_MS)
+  return () => {
+    clearInterval(fallback)
+    for (const channel of channels) void sb.removeChannel(channel)
   }
 }
 

@@ -30,6 +30,25 @@ export type SyncAction = {
   data: Row | null
 }
 
+/** The rows of one value of an index, and their array once it was read. */
+type Bucket = { rows: Map<string, Row>; list?: Row[] }
+
+const NONE: Row[] = []
+
+function addTo(index: Map<unknown, Bucket>, value: unknown, row: Row) {
+  const bucket = index.get(value)
+  if (!bucket) return void index.set(value, { rows: new Map([[row.id, row]]) })
+  bucket.rows.set(row.id, row)
+  bucket.list = undefined
+}
+
+function removeFrom(index: Map<unknown, Bucket>, value: unknown, id: string) {
+  const bucket = index.get(value)
+  if (!bucket?.rows.delete(id)) return
+  bucket.list = undefined
+  if (!bucket.rows.size) index.delete(value)
+}
+
 export class Pool {
   private base = new Map<string, Map<string, Row>>()
   private visible = new Map<string, Map<string, Row>>()
@@ -39,6 +58,8 @@ export class Pool {
   private versions = new Map<string, number>()
   private arrays = new Map<string, { version: number; rows: Row[] }>()
   private listeners = new Set<() => void>()
+  /** Model → column → value → its visible rows; built by the first `by`. */
+  private indexes = new Map<string, Map<string, Map<unknown, Bucket>>>()
 
   constructor(readonly models: readonly string[]) {
     for (const m of models) {
@@ -60,6 +81,29 @@ export class Pool {
     const rows = Array.from(this.visible.get(model)!.values())
     this.arrays.set(model, { version, rows })
     return rows as RowOf<M>[]
+  }
+
+  /**
+   * The rows of `model` whose `column` is `value` (a foreign key): looked
+   * up, not scanned. The same array until one of them changes, so what is
+   * derived from it can be cached by it.
+   */
+  by<M extends ModelName, C extends keyof RowOf<M> & string>(
+    model: M,
+    column: C,
+    value: RowOf<M>[C]
+  ): RowOf<M>[] {
+    let columns = this.indexes.get(model)
+    if (!columns) this.indexes.set(model, (columns = new Map()))
+    let index = columns.get(column)
+    if (!index) {
+      columns.set(column, (index = new Map()))
+      for (const row of this.visible.get(model)?.values() ?? [])
+        addTo(index, (row as Row)[column], row)
+    }
+    const bucket = index.get(value)
+    if (!bucket) return NONE as RowOf<M>[]
+    return (bucket.list ??= Array.from(bucket.rows.values())) as RowOf<M>[]
   }
 
   /** Grows with every change of `model`. */
@@ -100,20 +144,25 @@ export class Pool {
   }
 
   /**
-   * Adds server rows the pool does not have yet (from a query) and returns
-   * them. Rows it has are kept: sync actions keep them current, so they are
-   * at least as new.
+   * Adds the server rows of a query and returns those that were new or
+   * replaced. Rows the pool has are replaced only when the query is `newer`
+   * than the pool. `gone` are ids the server no longer has.
    */
-  merge(model: string, rows: Row[]) {
+  merge(model: string, rows: Row[], newer: boolean, gone: string[]) {
     const map = this.base.get(model)
     if (!map) return []
-    const added = rows.filter((r) => !map.has(r.id))
-    for (const r of added) {
-      map.set(r.id, r)
-      this.recompute(model, r.id)
-    }
-    if (added.length) this.notify([model])
+    const added = newer ? rows : rows.filter((r) => !map.has(r.id))
+    for (const r of added) map.set(r.id, r)
+    for (const id of gone) map.delete(id)
+    for (const { id } of added) this.recompute(model, id)
+    for (const id of gone) this.recompute(model, id)
+    if (added.length || gone.length) this.notify([model])
     return added
+  }
+
+  /** The confirmed rows of `model`, without pending changes. */
+  baseRows(model: string): Iterable<Row> {
+    return this.base.get(model)?.values() ?? []
   }
 
   /** The confirmed row, without pending changes. */
@@ -177,11 +226,18 @@ export class Pool {
     if (row && edits) row = { ...row, ...edits }
     const visible = this.visible.get(model)
     if (!visible) return
+    const before = visible.get(id)
     if (row) visible.set(id, row)
     else visible.delete(id)
+    for (const [column, index] of this.indexes.get(model) ?? []) {
+      if (before && (!row || before[column] !== row[column]))
+        removeFrom(index, before[column], id)
+      if (row) addTo(index, row[column], row)
+    }
   }
 
   private recomputeAll() {
+    this.indexes.clear()
     for (const m of this.models) {
       this.visible.set(m, new Map(this.base.get(m)))
       for (const { changes } of this.layers)

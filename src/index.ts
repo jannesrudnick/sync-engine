@@ -2,8 +2,10 @@ export {
   BATCH_LIMIT,
   SyncEngine,
   queryKey,
+  type DeltaPage,
   type DeltaReset,
   type EngineConfig,
+  type SyncStatus,
 } from "./engine"
 export type { Pool, SyncAction } from "./pool"
 export type {

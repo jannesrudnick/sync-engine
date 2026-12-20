@@ -1,6 +1,8 @@
 import { DRAFT_MUTATIONS } from "./draft";
 // PostgREST returns at most `max_rows` rows per request (Supabase: 1000).
 const PAGE_SIZE = 1000;
+/** How often to look for changes by hand while realtime is not connected. */
+const FALLBACK_POLL_MS = 30_000;
 /**
  * Models, bootstrap, delta, realtime and queries for a Supabase project
  * with the `sync_actions` table of `schema.sql`. `columns` lists per table
@@ -14,13 +16,15 @@ sb, columns, options = {}) {
     /** Every row of `model` in `source` (its table by default) matching `params`. */
     async function all(model, source = model, params = {}) {
         const rows = [];
-        for (let from = 0;; from += PAGE_SIZE) {
+        for (;;) {
             let q = sb.from(source).select(cols[model].join(","));
             for (const [column, value] of Object.entries(params))
                 q = value === null ? q.is(column, null) : q.eq(column, value);
-            const { data, error } = await q
-                .order("id")
-                .range(from, from + PAGE_SIZE - 1);
+            // After the last id, not by offset: an offset reads all it skips.
+            const last = rows.at(-1);
+            if (last)
+                q = q.gt("id", last.id);
+            const { data, error } = await q.order("id").limit(PAGE_SIZE);
             if (error)
                 throw error;
             rows.push(...(data ?? []));
@@ -30,6 +34,7 @@ sb, columns, options = {}) {
     }
     return {
         models: Object.keys(columns),
+        signatures: Object.fromEntries(Object.entries(cols).map(([m, list]) => [m, [...list].sort().join()])),
         async bootstrap(models) {
             // The sync id first: changes made while the rows load come again as
             // sync actions, and applying them twice is harmless.
@@ -65,6 +70,8 @@ sb, columns, options = {}) {
             return data;
         },
         subscribe(poke) {
+            if (options.topics)
+                return subscribeTopics(sb, options.topics, poke);
             const channel = sb
                 .channel("sync")
                 .on("postgres_changes", { event: "INSERT", schema: "public", table: "sync_actions" }, poke)
@@ -72,6 +79,31 @@ sb, columns, options = {}) {
                 .subscribe((status) => status === "SUBSCRIBED" && poke());
             return () => void sb.removeChannel(channel);
         },
+    };
+}
+function subscribeTopics(
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+sb, topics, poke) {
+    const joined = new Set();
+    const channels = topics.map((topic) => sb
+        .channel(topic, { config: { private: true } })
+        .on("broadcast", { event: "poke" }, poke));
+    // Private channels are joined with the user's token.
+    void sb.realtime.setAuth().then(() => channels.forEach((channel, i) => channel.subscribe((status) => {
+        if (status !== "SUBSCRIBED")
+            return void joined.delete(topics[i]);
+        joined.add(topics[i]);
+        // Realtime does not replay what happened while it was disconnected.
+        poke();
+    })));
+    const fallback = setInterval(() => {
+        if (joined.size < topics.length && !document.hidden)
+            poke();
+    }, FALLBACK_POLL_MS);
+    return () => {
+        clearInterval(fallback);
+        for (const channel of channels)
+            void sb.removeChannel(channel);
     };
 }
 /**

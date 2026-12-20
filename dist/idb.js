@@ -9,16 +9,31 @@ const result = (r) => new Promise((resolve, reject) => {
 });
 /**
  * Opens `name` with one object store per entry of `stores` (keyed by `id`).
- * A new `version` drops every store: the cache is refilled by a bootstrap.
+ * The database's own version only counts changes of that list: stores that
+ * are new are created, those no longer listed deleted, the others keep
+ * their rows. `created` runs in the same transaction, with the new ones.
  */
-export function openDb(name, version, stores) {
+export async function openDb(name, stores, created) {
+    const db = await open(name, undefined, stores, created);
+    const has = Array.from(db.objectStoreNames);
+    if (has.length === stores.length && stores.every((s) => has.includes(s)))
+        return db;
+    const next = db.version + 1;
+    db.close();
+    return open(name, next, stores, created);
+}
+function open(name, version, stores, created) {
     const req = indexedDB.open(name, version);
     req.onupgradeneeded = () => {
         const db = req.result;
-        for (const s of Array.from(db.objectStoreNames))
-            db.deleteObjectStore(s);
-        for (const s of stores)
+        const has = Array.from(db.objectStoreNames);
+        for (const s of has)
+            if (!stores.includes(s))
+                db.deleteObjectStore(s);
+        const missing = stores.filter((s) => !has.includes(s));
+        for (const s of missing)
             db.createObjectStore(s, { keyPath: "id" });
+        created(req.transaction, missing);
     };
     return new Promise((resolve, reject) => {
         let blocked = false;
@@ -34,7 +49,7 @@ export function openDb(name, version, stores) {
 }
 export const getAll = (db, store) => result(db.transaction(store).objectStore(store).getAll());
 /** Runs `fn` in one readwrite transaction over `stores`; resolves on commit. */
-export function write(db, stores, fn) {
+export async function write(db, stores, fn) {
     const t = db.transaction(stores, "readwrite");
     fn((name) => t.objectStore(name));
     return done(t);
