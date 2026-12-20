@@ -60,17 +60,17 @@ export function makeDraft(engine, model, id, isNew, fields = {}) {
         return patch;
     };
     const methods = {
-        save() {
+        save({ undo = true } = {}) {
             if (state.isNew) {
                 const values = state.changes;
                 const row = { ...values, id };
                 state.isNew = false;
                 state.changes = {};
                 changed();
-                engine.remember({ model, id, before: null, after: values });
-                return commit.call(engine, DRAFT_MUTATIONS.create, [model, id, values], [
-                    { model, id, op: "set", row },
-                ]);
+                const result = commit.call(engine, DRAFT_MUTATIONS.create, [model, id, values], [{ model, id, op: "set", row }]);
+                if (undo)
+                    engine.remember({ model, id, before: null, after: values }, result);
+                return result;
             }
             const patch = dirtyPatch();
             const row = saved();
@@ -86,12 +86,10 @@ export function makeDraft(engine, model, id, isNew, fields = {}) {
             showUnsaved();
             if (!result)
                 return Promise.resolve(row ? undefined : `The ${model} row ${id} no longer exists.`);
-            engine.remember({
-                model,
-                id,
-                before: Object.fromEntries(Object.keys(patch).map((k) => [k, row[k]])),
-                after: patch,
-            });
+            if (undo) {
+                const before = Object.keys(patch).map((k) => [k, row[k]]);
+                engine.remember({ model, id, before: Object.fromEntries(before), after: patch }, result);
+            }
             return result;
         },
         delete() {

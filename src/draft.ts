@@ -37,8 +37,10 @@ export type DraftMethods = {
    * Commits the changed fields (all of them for a new draft). Resolves like
    * `commit`: to the error message once it failed and was rolled back, or
    * undefined once the server ran it. Without changes it does nothing.
+   * `{ undo: false }` keeps it out of `SyncEngine.undo`: for what the app
+   * saves by itself (a row was opened), not the user.
    */
-  save(): Promise<string | undefined>
+  save(options?: { undo?: boolean }): Promise<string | undefined>
   /** Deletes the row (a new draft is only discarded). */
   delete(): Promise<string | undefined>
   /** Forgets the fields set since the last save. */
@@ -76,9 +78,7 @@ type State = {
 
 const states = new WeakMap<object, State>()
 
-type Engine = Pick<SyncEngine, "pool" | "commit"> & {
-  remember(edit: Edit): void
-}
+type Engine = Pick<SyncEngine, "pool" | "commit" | "remember">
 
 export function makeDraft<T extends { id: string }>(
   engine: Engine,
@@ -122,17 +122,22 @@ export function makeDraft<T extends { id: string }>(
   }
 
   const methods: DraftMethods = {
-    save() {
+    save({ undo = true } = {}) {
       if (state.isNew) {
         const values = state.changes
         const row: Row = { ...values, id }
         state.isNew = false
         state.changes = {}
         changed()
-        engine.remember({ model, id, before: null, after: values })
-        return commit.call(engine, DRAFT_MUTATIONS.create, [model, id, values], [
-          { model, id, op: "set", row } as Change,
-        ])
+        const result = commit.call(
+          engine,
+          DRAFT_MUTATIONS.create,
+          [model, id, values],
+          [{ model, id, op: "set", row } as Change]
+        )
+        if (undo)
+          engine.remember({ model, id, before: null, after: values }, result)
+        return result
       }
       const patch = dirtyPatch()
       const row = saved()
@@ -151,12 +156,13 @@ export function makeDraft<T extends { id: string }>(
         return Promise.resolve(
           row ? undefined : `The ${model} row ${id} no longer exists.`
         )
-      engine.remember({
-        model,
-        id,
-        before: Object.fromEntries(Object.keys(patch).map((k) => [k, row![k]])),
-        after: patch,
-      })
+      if (undo) {
+        const before = Object.keys(patch).map((k) => [k, row![k]])
+        engine.remember(
+          { model, id, before: Object.fromEntries(before), after: patch },
+          result
+        )
+      }
       return result
     },
     delete() {

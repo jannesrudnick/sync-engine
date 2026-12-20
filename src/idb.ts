@@ -14,23 +14,57 @@ const result = <T>(r: IDBRequest<T>) =>
 
 /**
  * Opens `name` with one object store per entry of `stores` (keyed by `id`).
- * A new `version` drops every store: the cache is refilled by a bootstrap.
+ * The database's own version only counts changes of that list: stores that
+ * are new are created, those no longer listed deleted, the others keep
+ * their rows. `created` runs in the same transaction, with the new ones.
  */
-export function openDb(name: string, version: number, stores: string[]) {
+export async function openDb(
+  name: string,
+  stores: string[],
+  created: (t: IDBTransaction, stores: string[]) => void
+) {
+  const db = await open(name, undefined, stores, created)
+  const has = Array.from(db.objectStoreNames)
+  if (has.length === stores.length && stores.every((s) => has.includes(s)))
+    return db
+  const next = db.version + 1
+  db.close()
+  return open(name, next, stores, created)
+}
+
+function open(
+  name: string,
+  version: number | undefined,
+  stores: string[],
+  created: (t: IDBTransaction, stores: string[]) => void
+) {
   const req = indexedDB.open(name, version)
   req.onupgradeneeded = () => {
     const db = req.result
-    for (const s of Array.from(db.objectStoreNames)) db.deleteObjectStore(s)
-    for (const s of stores) db.createObjectStore(s, { keyPath: "id" })
+    const has = Array.from(db.objectStoreNames)
+    for (const s of has) if (!stores.includes(s)) db.deleteObjectStore(s)
+    const missing = stores.filter((s) => !has.includes(s))
+    for (const s of missing) db.createObjectStore(s, { keyPath: "id" })
+    created(req.transaction!, missing)
   }
-  return result(req)
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    let blocked = false
+    // Opened after all, once given up on: let go, or it blocks the next upgrade.
+    req.onsuccess = () => (blocked ? req.result.close() : resolve(req.result))
+    req.onerror = () => reject(req.error)
+    // An older tab without `onversionchange` would hold the upgrade forever.
+    req.onblocked = () => {
+      blocked = true
+      reject(new Error(`${name} is held by another tab`))
+    }
+  })
 }
 
 export const getAll = <T>(db: IDBDatabase, store: string) =>
   result<T[]>(db.transaction(store).objectStore(store).getAll())
 
 /** Runs `fn` in one readwrite transaction over `stores`; resolves on commit. */
-export function write(
+export async function write(
   db: IDBDatabase,
   stores: string[],
   fn: (store: (name: string) => IDBObjectStore) => void

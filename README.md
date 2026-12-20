@@ -5,8 +5,11 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
 ## How it works
 
 - **Object pool.** Every row the user may read lives in memory (`src/pool.ts`) and in IndexedDB (`src/idb.ts`, one database per user). After the first visit, the app renders from IndexedDB at once and catches up in the background.
-- **Sync actions.** A trigger appends each change of a synced table to `sync_actions`. The `id` of that row is the sync id, and a user's sync ids commit in order. The client keeps its `lastSyncId` and fetches everything after it. Realtime on `sync_actions` only pokes the client to fetch; it is not the source of truth. Focus and `online` poke it too.
+- **Sync actions.** A trigger appends each change of a synced table to `sync_actions`. The `id` of that row is the sync id, and a user's sync ids commit in order. The client keeps its `lastSyncId` and fetches everything after it. Realtime only pokes the client to fetch; it is not the source of truth. Focus and `online` poke it too. With `supabaseSource(…, { topics })` the poke is a private broadcast sent once per database transaction (`poke_sync_clients` in `schema.sql`); without it every client listens to all inserts into `sync_actions`, each checked against RLS per client.
 - **Bootstrap.** Runs on the first start, or when `schemaVersion` changes: it loads all rows plus the sync id they are as of. Lazy models are left out; queries load their rows from a server view (see step 7).
+- **New columns.** The cache remembers per model the `signature` its rows were written with (`supabaseSource`: its columns). After a release that syncs other columns, only those models are loaded again. Nothing has to be bumped, and unsent edits stay, as they do with a new `schemaVersion`.
+- **Status.** `engine.status` is "loading", "ready", "offline" or "failed"; pool subscribers hear of changes. The engine keeps trying by itself.
+- **Compaction and reset.** `sync_actions` is a log and stays whole. The delta may send only the newest action of each row after the client's sync id (`sync_delta` in `schema.sql`, `supabaseSource(…, { deltaFunction: "sync_delta" })`), so a client that was away gets each row once. When the client is too far behind, the delta answers `{ reset: true }` and the engine bootstraps again while running: the pool gets the server's rows, unconfirmed edits stay laid over them, and nothing reloads (like Replicache's `clear`, Electric's `must-refetch`).
 - **Transactions.** An edit is a server mutation (`name`, `args`) plus its optimistic changes (`set` / `patch` / `delete` of rows):
   - The changes are laid over the pool in the same tick.
   - The transaction is stored in IndexedDB and sent in batches, in order (`EngineConfig.send`).
@@ -60,7 +63,8 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
      new SyncEngine({
        name: `myapp-sync:${userId}`,
        schemaVersion: 1,
-       ...supabaseSource(createBrowserClient(), COLUMNS), // models, bootstrap, delta, realtime, queries
+       // models, bootstrap, delta, realtime, queries; deltaFunction: compacted delta (schema.sql)
+       ...supabaseSource(createBrowserClient(), COLUMNS, { deltaFunction: "sync_delta" }),
        lazy: ["issues"], // optional: loaded by queries only (step 7)
        send: runTransactions,
        onError: (_name, error) => toast.error(error),
@@ -125,7 +129,8 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
    - With `filter` (the view's condition, in TypeScript) the result is every row in the pool that passes: an edit that ends the match, or a new row that starts one, shows at once. Without it, the result is the rows the last fetch returned, fetched again whenever the model changes while it is shown.
    - Results are cached in IndexedDB, so the next visit shows them at once and fetches in the background.
    - `useLoadedQuery` suspends instead of returning undefined; `getEngine().loadQuery(spec)` / `queryRows(spec)` outside React.
-   - Rows of lazy models that change while the app runs arrive by sync action and stay in the pool.
+   - Sync actions keep the loaded rows of lazy models current, and never bring rows no query asked for. A server may leave the actions of lazy models out of the delta and only name the models (`DeltaPage.changed`): the shown queries of them are then fetched again, and what they no longer return leaves the pool.
+   - An ordinary model can be partial as well: let `bootstrap` and `delta` bring only the rows the app works with (contacts in an open deal, not all contacts), and open any other row with a query. Name the model in `DeltaPage.changed` when the delta leaves actions of it out. A newer query answer always replaces what the pool has.
 
 8. Or write with drafts, as with Linear's models: assign fields, then `save()`. A save is a `commit` of a generic mutation (`sync.create` / `sync.update` / `sync.delete`), so it is optimistic, queued and rolled back like any other edit.
 
@@ -144,7 +149,7 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
 
    Unset fields read through to the pool, so a draft shows what changes elsewhere. `isDirty`, `isNew` and `discard()` are there too; `save`, `delete`, `discard`, `isDirty` and `isNew` can't be column names. In React, `useDraft("issues", id)` keeps one draft per row and re-renders when you assign to it.
 
-   Undo and redo, as in Linear: every `save()` remembers the old values of the fields it changed. `getEngine().undo()` saves them again as a new transaction (a created row is deleted), `redo()` makes the edit again; `canUndo` / `canRedo` say whether there is one. The history is this tab's, the last 100 edits, and is gone on reload. Deletes can't be undone.
+   Undo and redo, as in Linear: every `save()` remembers the old values of the fields it changed. `getEngine().undo()` saves them again as a new transaction (a created row is deleted), `redo()` makes the edit again; `canUndo` / `canRedo` say whether there is one. The history is this tab's, the last 100 edits, and is gone on reload. Deletes can't be undone. `save({ undo: false })` keeps an edit out of it: for what the app saves by itself, such as a "seen" mark.
 
    On the server, run them with `runDraftMutation` in the batch of step 3. It writes only the columns you list (never `id` or `user_id`) and returns null for your own mutations:
 
@@ -159,11 +164,11 @@ A local-first sync engine after Linear's, for React + Supabase. Peer dependencie
 
 ## Developing
 
-`npm install`, then `npm run typecheck` / `npm run build`. `dist` is committed, so installs need no build step: rebuild and commit it with every change. Bump `version` in `package.json` and tag (`v0.2.0`) to release; apps pin a tag with `github:jannesrudnick/sync-engine#v0.2.0`.
+`npm install`, then `npm run typecheck` / `npm test` / `npm run build`. `dist` is committed, so installs need no build step: rebuild and commit it with every change. Bump `version` in `package.json` and tag (`v0.2.0`) to release; apps pin a tag with `github:jannesrudnick/sync-engine#v0.2.0`.
 
 ## Limits
 
 - One sync group per user (`user_id`). Linear has workspaces and teams. A team model would add a group column and filter on it.
-- Views scan whole models. Add indexes by foreign key once a model holds tens of thousands of rows.
+- A view is recomputed when any row of its models changes. Look rows up with `pool.by("issues", "project_id", id)`, an index by foreign key that edits keep current, rather than scanning `pool.rows`; the same array until one of its rows changes.
 - Lazy models (step 7) are loaded by equality queries on a view; ranges, paging and search need a view per case. Their rows are never evicted from the pool. Leave large columns out of the trigger and load them on demand.
-- `sync_actions` is never pruned. Prune old rows once it gets large: a client behind the oldest row then needs a full bootstrap (TODO: detect it).
+- `sync_actions` is never pruned; it can serve as the history of every row. Compaction happens when reading (`sync_delta`), and clients far behind bootstrap again. If you prune it anyway, have `sync_delta` answer `{ reset: true }` to a client whose sync id is older than the oldest row.

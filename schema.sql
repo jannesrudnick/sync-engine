@@ -89,3 +89,96 @@ end;
 $$;
 
 revoke execute on function public.record_sync_action() from public, anon, authenticated;
+
+-- The compacted delta (supabaseSource's `deltaFunction`): the actions after
+-- `after` the caller may read (RLS), only the newest of each row, oldest
+-- first, at most `max`. The last one is the newest action up to its id, so
+-- the client's sync id moves to it; rows whose newest action lies beyond
+-- come on a later page, and a page shorter than `max` is the last.
+-- `{ "reset": true }` when the first action the client is missing is older
+-- than 30 days: it bootstraps again instead. Measured from the first missed
+-- action, so a client that just bootstrapped is never reset.
+create function public.sync_delta(after bigint, max integer)
+returns jsonb
+language plpgsql
+stable
+set search_path = ''
+as $$
+declare
+  page_size integer := least(greatest(coalesce(sync_delta.max, 1000), 1), 1000);
+  cursor_id bigint := coalesce(sync_delta.after, 0);
+  first_missed timestamptz;
+  actions jsonb;
+begin
+  with visible as (
+    select s.id, s.model, s.model_id, s.created_at from public.sync_actions s
+    where s.user_id = (select auth.uid()) and s.id > cursor_id
+  ),
+  newest as (
+    select distinct on (v.model, v.model_id) v.id
+    from visible v
+    order by v.model, v.model_id, v.id desc
+  ),
+  page as (
+    select n.id from newest n order by n.id limit page_size
+  )
+  select
+    (select v.created_at from visible v order by v.id limit 1),
+    coalesce(
+      (select jsonb_agg(
+          jsonb_build_object(
+            'id', s.id, 'model', s.model, 'model_id', s.model_id,
+            'action', s.action, 'data', s.data
+          ) order by s.id)
+        from page p join public.sync_actions s on s.id = p.id),
+      '[]'::jsonb
+    )
+  into first_missed, actions;
+
+  if first_missed < now() - interval '30 days' then
+    return jsonb_build_object('reset', true);
+  end if;
+  return jsonb_build_object('actions', actions);
+end;
+$$;
+
+revoke execute on function public.sync_delta(bigint, integer) from public, anon;
+grant execute on function public.sync_delta(bigint, integer) to authenticated;
+
+-- The poke (supabaseSource's `topics`): tells the clients that there is
+-- something to fetch, once per transaction and topic, when it commits. Here
+-- one topic per user; with shared rows, one per group that reads them.
+--
+--   supabaseSource(sb, COLUMNS, { topics: [`sync:${userId}`] })
+--
+-- The app then needs no `alter publication` for sync_actions.
+create function public.poke_sync_clients()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  topic text := 'sync:' || new.user_id;
+  poked text := coalesce(current_setting('sync.poked', true), '');
+begin
+  if position(topic in poked) = 0 then
+    perform set_config('sync.poked', poked || ' ' || topic, true);
+    perform realtime.send('{}'::jsonb, 'poke', topic, true);
+  end if;
+  return null;
+end;
+$$;
+
+revoke execute on function public.poke_sync_clients() from public, anon, authenticated;
+
+create trigger poke_sync_clients
+  after insert on public.sync_actions
+  for each row execute function public.poke_sync_clients();
+
+create policy "own sync topic" on realtime.messages
+  for select to authenticated
+  using (
+    extension = 'broadcast'
+    and (select realtime.topic()) = 'sync:' || (select auth.uid())
+  );

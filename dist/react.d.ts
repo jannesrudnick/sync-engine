@@ -8,8 +8,7 @@ export declare const hasEngine: () => boolean;
 /**
  * A view of the pool: `compute(pool, key)`, recomputed only when one of
  * `models` changed, so the same key gives the same object until then.
- * ponytail: views scan whole models; add indexes by foreign key once a
- * model holds tens of thousands of rows.
+ * Look rows up by a foreign key with `pool.by` instead of scanning a model.
  */
 export declare function view<T>(models: readonly ModelName[], compute: (pool: Pool, key: string) => T): (key?: string) => T;
 /**

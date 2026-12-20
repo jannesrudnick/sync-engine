@@ -17,8 +17,14 @@ import type { Change, FieldsOf, ModelName, MutationArgs, MutationName, QuerySpec
  *   are sent later; a tab sends its own, and those of tabs that were closed.
  *
  * - Lazy models are not bootstrapped: queries (`queryRows`) load the rows
- *   a screen needs from a server view. Sync actions keep loaded rows
- *   current, as for any other model.
+ *   a screen needs from a server view. Sync actions keep the loaded rows
+ *   current and never bring others; a server that leaves them out of the
+ *   delta names the model (`DeltaPage.changed`), and the shown queries of
+ *   it are fetched again.
+ * - An ordinary model may be partial too: the server bootstraps and sends
+ *   the rows the app works with, and a query loads any other one.
+ * - A new version of the app that syncs other columns loads only the models
+ *   that changed (`signatures`); unsent edits survive it.
  *
  * This file knows nothing of the app: the models and how to talk to the
  * server come in through `EngineConfig`.
@@ -27,8 +33,19 @@ import type { Change, FieldsOf, ModelName, MutationArgs, MutationName, QuerySpec
 export type EngineConfig = {
     /** IndexedDB name; one database per user. */
     name: string;
-    /** Bump to drop the local cache (new models or columns). */
+    /**
+     * Bump to load every model again, when it is not about columns (other
+     * rows became readable). Unsent edits stay.
+     */
     schemaVersion: number;
+    /**
+     * Per model what its cached rows depend on, e.g. its columns
+     * (`supabaseSource` gives them). A model whose signature differs from the
+     * one its cache was written with is loaded again, the others are not.
+     */
+    signatures?: {
+        readonly [M in ModelName]?: string;
+    };
     models: readonly ModelName[];
     /** Models loaded only by queries, not by the bootstrap. */
     lazy?: readonly ModelName[];
@@ -45,8 +62,14 @@ export type EngineConfig = {
         syncId: number;
         rows: Row[];
     }>;
-    /** Sync actions after `syncId`, oldest first, at most `limit`. */
-    delta(syncId: number, limit: number): Promise<SyncAction[]>;
+    /**
+     * Sync actions after `syncId`, oldest first, at most `limit`. A page
+     * shorter than `limit` means there are no more. The server may compact
+     * them (only the newest action of each row), as long as the last action
+     * of a page is the newest one up to its id. `{ reset: true }` says the
+     * client is too far behind: the engine bootstraps again instead.
+     */
+    delta(syncId: number, limit: number): Promise<SyncAction[] | DeltaPage | DeltaReset>;
     /** Calls `poke` when there may be new sync actions; returns the unsubscribe. */
     subscribe(poke: () => void): () => void;
     /**
@@ -63,6 +86,25 @@ export type EngineConfig = {
     /** A transaction failed that no caller waits for (e.g. sent after a reload). */
     onError(name: string, error: string): void;
 };
+/** `EngineConfig.delta`'s answer when catching up would cost more than a bootstrap. */
+export type DeltaReset = {
+    reset: true;
+};
+/**
+ * A page that leaves out actions: `syncId` is how far it got (its last
+ * action may be older), `changed` the models it left actions out of.
+ */
+export type DeltaPage = {
+    actions: SyncAction[];
+    syncId: number;
+    changed?: readonly string[];
+};
+/**
+ * How the engine is doing, for the app to show. "offline" and "failed" also
+ * stand before the first load is done (`isReady` false); the engine keeps
+ * trying by itself in either.
+ */
+export type SyncStatus = "loading" | "ready" | "offline" | "failed";
 /** Transactions per request; the rest go in the next one. */
 export declare const BATCH_LIMIT = 100;
 export declare class SyncEngine {
@@ -73,12 +115,19 @@ export declare class SyncEngine {
     isReady: boolean;
     private db;
     private lastSyncId;
+    private asOf;
+    private lazy;
+    /** Failed requests in a row, and what they say. */
+    private failures;
+    private problem;
     private tab;
     private transactions;
     private waiting;
     private sending;
+    private stopped;
     private retries;
     private retryTimer;
+    private pokeTimer;
     private catchingUp;
     private catchUpAgain;
     private cleanup;
@@ -90,6 +139,7 @@ export declare class SyncEngine {
     private undone;
     private replaying;
     private refetchTimer;
+    private refetch;
     constructor(config: EngineConfig);
     /**
      * Makes an edit: applies `changes` to the pool now and sends the server
@@ -102,8 +152,10 @@ export declare class SyncEngine {
      * `draft.ts`). Throws when the pool has no such row.
      */
     draft<M extends ModelName>(model: M, id: string): Draft<RowOf<M>>;
-    /** Called by a draft's `save()`: the edit, for `undo`. */
-    remember(edit: Edit): void;
+    /** Called by a draft's `save()`: the edit, for `undo`, unless it fails. */
+    remember(edit: Edit, result: Promise<string | undefined>): void;
+    /** An edit that was rolled back has nothing to take back or make again. */
+    private forgetIfFailed;
     /** Whether `undo` / `redo` has an edit to take back or make again. */
     get canUndo(): boolean;
     get canRedo(): boolean;
@@ -145,11 +197,19 @@ export declare class SyncEngine {
     sync(): Promise<void>;
     /** Whether edits are waiting to be sent or confirmed. */
     get pending(): boolean;
+    /** See `SyncStatus`; pool subscribers hear of changes. */
+    get status(): SyncStatus;
     /** The IndexedDB name. */
     get name(): string;
     stop(): void;
     private start;
+    /**
+     * The cache as far as it can be used: the rows of the models in `fresh`.
+     * Null without one (first visit, other `schemaVersion`).
+     */
     private readCache;
+    private restoreQueries;
+    private signatures;
     /**
      * Takes over stored transactions whose tab is gone (reloaded or closed).
      * Those of tabs still open stay theirs.
@@ -157,20 +217,57 @@ export declare class SyncEngine {
     private adopt;
     /** Held as long as this tab lives, so other tabs know it is open. */
     private holdTabLock;
+    /**
+     * Loads the models the cache has no usable rows of (all without one) and
+     * writes them to it.
+     */
     private bootstrap;
+    /**
+     * Bootstraps again while running, when the server says this client is
+     * too far behind (`DeltaReset`), like Replicache's `clear` patch: the
+     * pool gets the server's rows, the edits not confirmed yet stay laid over
+     * them, and nothing reloads. Lazy models are emptied and the shown
+     * queries fetched again, since the actions that kept them current were
+     * skipped. A failure is thrown to `catchUp`; the next poke tries again.
+     */
+    private reset;
     private subscribe;
+    /**
+     * Catches up in a moment. Pokes in between change nothing: waiting for a
+     * quiet moment would put it off as long as someone keeps writing.
+     */
+    private poke;
+    private worked;
+    /** A request failed (null: the browser says it is offline). */
+    private failed;
     /** Applies every sync action after `lastSyncId`; one run at a time. */
     private catchUp;
-    private applyActions;
+    private applyPage;
+    /**
+     * Whether an action's row belongs in the pool: any row of an ordinary
+     * model; of a lazy one those already loaded, and new ones that a shown
+     * query asks for.
+     */
+    private keeps;
     /** Drops the transactions whose effect has arrived as a sync action. */
     private completeConfirmed;
     /** Sends the transactions not sent yet, in order, as batches. */
     private flush;
     private queryState;
     private fetchQuery;
-    /** Fetches the shown queries without `filter` of the models that changed. */
+    /**
+     * The rows a query had before and its new answer lacks: deleted on the
+     * server, unless another shown query still has them.
+     */
+    private goneFrom;
+    /**
+     * Fetches again the shown queries whose answer may have changed: those
+     * without `filter` (the client can't tell), and all of a model the delta
+     * left actions out of (`left`). At most once per REFETCH_MS.
+     */
     private refetchQueries;
-    private persistAll;
+    /** Writes `models` to the cache as the pool has them now. */
+    private persist;
     private store;
     private unstore;
 }

@@ -1,6 +1,6 @@
 {
   "name": "@jannesrudnick/sync-engine",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "description": "Local-first sync engine after Linear's, for React + Supabase.",
   "type": "module",
   "exports": {
@@ -14,11 +14,15 @@
     },
     "./schema.sql": "./schema.sql"
   },
-  "files": ["dist", "schema.sql"],
+  "files": [
+    "dist",
+    "schema.sql"
+  ],
   "sideEffects": false,
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test --test-force-exit test/engine.test.mjs"
   },
   "peerDependencies": {
     "@supabase/supabase-js": "^2.0.0",
@@ -27,7 +31,9 @@
   "devDependencies": {
     "@supabase/supabase-js": "^2.118.0",
     "@types/react": "^19.0.0",
+    "fake-indexeddb": "^6.2.9",
     "react": "^19.0.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.0.0"
   }
 }

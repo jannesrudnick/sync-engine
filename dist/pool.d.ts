@@ -30,10 +30,18 @@ export declare class Pool {
     private versions;
     private arrays;
     private listeners;
+    /** Model → column → value → its visible rows; built by the first `by`. */
+    private indexes;
     constructor(models: readonly string[]);
     get<M extends ModelName>(model: M, id: string): RowOf<M> | undefined;
     /** All rows of `model`; the same array until one of them changes. */
     rows<M extends ModelName>(model: M): RowOf<M>[];
+    /**
+     * The rows of `model` whose `column` is `value` (a foreign key): looked
+     * up, not scanned. The same array until one of them changes, so what is
+     * derived from it can be cached by it.
+     */
+    by<M extends ModelName, C extends keyof RowOf<M> & string>(model: M, column: C, value: RowOf<M>[C]): RowOf<M>[];
     /** Grows with every change of `model`. */
     version(model: string): number;
     subscribe(listener: () => void): () => undefined;
@@ -42,11 +50,13 @@ export declare class Pool {
     /** Applies server changes to base; returns the rows to store and delete. */
     apply(actions: SyncAction[]): Map<string, Set<string>>;
     /**
-     * Adds server rows the pool does not have yet (from a query) and returns
-     * them. Rows it has are kept: sync actions keep them current, so they are
-     * at least as new.
+     * Adds the server rows of a query and returns those that were new or
+     * replaced. Rows the pool has are replaced only when the query is `newer`
+     * than the pool. `gone` are ids the server no longer has.
      */
-    merge(model: string, rows: Row[]): Row[];
+    merge(model: string, rows: Row[], newer: boolean, gone: string[]): Row[];
+    /** The confirmed rows of `model`, without pending changes. */
+    baseRows(model: string): Iterable<Row>;
     /** The confirmed row, without pending changes. */
     baseRow(model: string, id: string): Row | undefined;
     /**
