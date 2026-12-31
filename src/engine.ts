@@ -701,11 +701,15 @@ export class SyncEngine {
   }
 
   private async applyPage({ actions, syncId, changed = [] }: DeltaPage) {
-    const touched = this.pool.apply(
-      actions.filter((a) => a.id > (this.asOf[a.model] ?? 0) && this.keeps(a))
-    )
-    this.lastSyncId = syncId
-    this.completeConfirmed()
+    // Together: the page is told once, and an edit never shows twice.
+    const touched = this.pool.batch(() => {
+      const touched = this.pool.apply(
+        actions.filter((a) => a.id > (this.asOf[a.model] ?? 0) && this.keeps(a))
+      )
+      this.lastSyncId = syncId
+      this.completeConfirmed()
+      return touched
+    })
     this.refetchQueries(new Set(actions.map((a) => a.model)), new Set(changed))
     const db = this.db
     if (!db) return
@@ -747,7 +751,9 @@ export class SyncEngine {
     )
     if (!done.length) return
     this.transactions = this.transactions.filter((tx) => !done.includes(tx))
-    for (const tx of done) this.pool.drop(tx.id)
+    this.pool.batch(() => {
+      for (const tx of done) this.pool.drop(tx.id)
+    })
     void this.unstore(done)
   }
 
@@ -781,7 +787,7 @@ export class SyncEngine {
     this.sending = false
 
     const failed: Transaction[] = []
-    batch.forEach((tx, i) => {
+    this.pool.batch(() => batch.forEach((tx, i) => {
       const { error, syncId } = results[i] ?? { error: "Keine Antwort." }
       const resolve = this.waiting.get(tx.id)
       this.waiting.delete(tx.id)
@@ -794,7 +800,7 @@ export class SyncEngine {
         tx.syncId = syncId
         resolve?.(undefined)
       }
-    })
+    }))
     this.transactions = this.transactions.filter((tx) => !failed.includes(tx))
     void this.unstore(failed)
     void this.store(batch.filter((tx) => !failed.includes(tx)))

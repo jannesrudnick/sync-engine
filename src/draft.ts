@@ -121,60 +121,64 @@ export function makeDraft<T extends { id: string }>(
     return patch
   }
 
-  const methods: DraftMethods = {
-    save({ undo = true } = {}) {
-      if (state.isNew) {
-        const values = state.changes
-        const row: Row = { ...values, id }
-        state.isNew = false
-        state.changes = {}
-        changed()
-        const result = commit.call(
-          engine,
-          DRAFT_MUTATIONS.create,
-          [model, id, values],
-          [{ model, id, op: "set", row } as Change]
-        )
-        if (undo)
-          engine.remember({ model, id, before: null, after: values }, result)
-        return result
-      }
-      const patch = dirtyPatch()
-      const row = saved()
+  // Several changes of the pool each, that the page hears of once (`batch`).
+  function save({ undo = true }: { undo?: boolean } = {}) {
+    if (state.isNew) {
+      const values = state.changes
+      const row: Row = { ...values, id }
+      state.isNew = false
       state.changes = {}
       changed()
-      // The transaction goes on first, then the unsaved layer comes off:
-      // the view never falls back to the old values in between.
-      const result =
-        Object.keys(patch).length && row
-          ? commit.call(engine, DRAFT_MUTATIONS.update, [model, id, patch], [
-              { model, id, op: "patch", patch } as Change,
-            ])
-          : undefined
-      showUnsaved()
-      if (!result)
-        return Promise.resolve(
-          row ? undefined : `The ${model} row ${id} no longer exists.`
-        )
-      if (undo) {
-        const before = Object.keys(patch).map((k) => [k, row![k]])
-        engine.remember(
-          { model, id, before: Object.fromEntries(before), after: patch },
-          result
-        )
-      }
+      const result = commit.call(
+        engine,
+        DRAFT_MUTATIONS.create,
+        [model, id, values],
+        [{ model, id, op: "set", row } as Change]
+      )
+      if (undo)
+        engine.remember({ model, id, before: null, after: values }, result)
       return result
-    },
-    delete() {
-      const wasNew = state.isNew
-      state.changes = {}
-      changed()
-      showUnsaved()
-      if (wasNew) return Promise.resolve(undefined)
-      return commit.call(engine, DRAFT_MUTATIONS.delete, [model, id], [
-        { model, id, op: "delete" } as Change,
-      ])
-    },
+    }
+    const patch = dirtyPatch()
+    const row = saved()
+    state.changes = {}
+    changed()
+    // The transaction goes on first, then the unsaved layer comes off:
+    // the view never falls back to the old values in between.
+    const result =
+      Object.keys(patch).length && row
+        ? commit.call(engine, DRAFT_MUTATIONS.update, [model, id, patch], [
+            { model, id, op: "patch", patch } as Change,
+          ])
+        : undefined
+    showUnsaved()
+    if (!result)
+      return Promise.resolve(
+        row ? undefined : `The ${model} row ${id} no longer exists.`
+      )
+    if (undo) {
+      const before = Object.keys(patch).map((k) => [k, row![k]])
+      engine.remember(
+        { model, id, before: Object.fromEntries(before), after: patch },
+        result
+      )
+    }
+    return result
+  }
+  function remove(): Promise<string | undefined> {
+    const wasNew = state.isNew
+    state.changes = {}
+    changed()
+    showUnsaved()
+    if (wasNew) return Promise.resolve(undefined)
+    return commit.call(engine, DRAFT_MUTATIONS.delete, [model, id], [
+      { model, id, op: "delete" } as Change,
+    ])
+  }
+
+  const methods: DraftMethods = {
+    save: (options) => engine.pool.batch(() => save(options)),
+    delete: () => engine.pool.batch(remove),
     discard() {
       state.changes = {}
       changed()
