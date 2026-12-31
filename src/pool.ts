@@ -58,6 +58,8 @@ export class Pool {
   private versions = new Map<string, number>()
   private arrays = new Map<string, { version: number; rows: Row[] }>()
   private listeners = new Set<() => void>()
+  /** Models changed in the running `batch`; null outside of one. */
+  private held: Set<string> | null = null
   /** Model → column → value → its visible rows; built by the first `by`. */
   private indexes = new Map<string, Map<string, Map<unknown, Bucket>>>()
 
@@ -215,6 +217,22 @@ export class Pool {
     this.notify(layer.changes.map((c) => c.model))
   }
 
+  /**
+   * Runs `change` and tells the subscribers once, at its end: every view on
+   * the page is computed again each time they are told. Reads in between see
+   * each change at once.
+   */
+  batch<T>(change: () => T): T {
+    if (this.held) return change()
+    const held = (this.held = new Set<string>())
+    try {
+      return change()
+    } finally {
+      this.held = null
+      if (held.size) this.tell()
+    }
+  }
+
   /** Tells every subscriber to read again (e.g. once the pool is ready). */
   touch(models: Iterable<string> = this.models) {
     this.notify(models)
@@ -248,8 +266,14 @@ export class Pool {
   }
 
   private notify(models: Iterable<string>) {
-    for (const m of new Set(models))
+    for (const m of new Set(models)) {
       this.versions.set(m, (this.versions.get(m) ?? 0) + 1)
+      this.held?.add(m)
+    }
+    if (!this.held) this.tell()
+  }
+
+  private tell() {
     for (const l of this.listeners) l()
   }
 }

@@ -277,3 +277,21 @@ test("the status says when the server can't be reached, and recovers", async () 
   assert.equal(e.status, "ready")
   e.stop()
 })
+
+test("a save tells the page once, and once more when it is confirmed", async () => {
+  const s = server({ people: [{ id: id(1), name: "a" }, { id: id(2), name: "a" }] })
+  const e = start(s, newDb())
+  await e.ready
+  await settle()
+  const drafts = [1, 2].map((n) => e.draft("people", id(n)))
+  for (const d of drafts) d.name = "b"
+  let told = 0
+  e.pool.subscribe(() => told++)
+  const saved = drafts[0].save()
+  assert.equal(told, 1)
+  assert.equal(e.pool.get("people", id(1)).name, "b")
+  await Promise.all([saved, drafts[1].save()])
+  while (e.pending) await sleep(5)
+  assert.ok(told <= 4, `told ${told} times`)
+  e.stop()
+})

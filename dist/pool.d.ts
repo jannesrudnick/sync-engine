@@ -30,6 +30,8 @@ export declare class Pool {
     private versions;
     private arrays;
     private listeners;
+    /** Models changed in the running `batch`; null outside of one. */
+    private held;
     /** Model → column → value → its visible rows; built by the first `by`. */
     private indexes;
     constructor(models: readonly string[]);
@@ -73,9 +75,16 @@ export declare class Pool {
     push(key: string, changes: Change[]): void;
     /** Takes a transaction's changes off again (failed or confirmed). */
     drop(key: string): void;
+    /**
+     * Runs `change` and tells the subscribers once, at its end: every view on
+     * the page is computed again each time they are told. Reads in between see
+     * each change at once.
+     */
+    batch<T>(change: () => T): T;
     /** Tells every subscriber to read again (e.g. once the pool is ready). */
     touch(models?: Iterable<string>): void;
     private recompute;
     private recomputeAll;
     private notify;
+    private tell;
 }
